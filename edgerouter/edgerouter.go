@@ -313,7 +313,10 @@ func (er *EdgeRouter) TryConnectRouter(ctx context.Context) {
 			er.routerWs.SetReadLimit(WsReadLimit)
 			err = er.connectMMTPToRouter(ctx)
 			if err != nil {
-				log.Error(err)
+				log.Errorf("MMTP connect failed, retrying: %v", err)
+				er.routerWs.CloseNow()
+				er.routerWs = nil
+				continue
 			}
 			log.Info("Router connected")
 			return
@@ -433,25 +436,34 @@ func handleHttpConnection(outgoingChannel chan<- *mmtp.MmtpMessage, subs map[str
 		agentMrn = strings.ToLower(agentMrn)
 
 		//Authenticate agent
-		signatureAlgorithm, authenticated, err := auth.AuthenticateConsumer(request, agentMrn)
-		if err != nil {
-			var certErr *auth.CertValErr
-			var sigAlgErr *auth.SigAlgErr
-			var mrnErr *auth.MrnMismatchErr
-			switch {
-			case errors.As(err, &certErr):
-			case errors.As(err, &sigAlgErr):
-				if wsErr := c.Close(websocket.StatusPolicyViolation, err.Error()); wsErr != nil {
-					log.Error(wsErr)
+		var signatureAlgorithm x509.SignatureAlgorithm
+		var authenticated bool
+		if request.TLS != nil {
+			var err error
+			signatureAlgorithm, authenticated, err = auth.AuthenticateConsumer(request, agentMrn)
+			if err != nil {
+				var certErr *auth.CertValErr
+				var sigAlgErr *auth.SigAlgErr
+				var mrnErr *auth.MrnMismatchErr
+				switch {
+				case errors.As(err, &certErr):
+				case errors.As(err, &sigAlgErr):
+					if wsErr := c.Close(websocket.StatusPolicyViolation, err.Error()); wsErr != nil {
+						log.Error(wsErr)
+					}
+				case errors.As(err, &mrnErr):
+					if wsErr := c.Close(websocket.StatusUnsupportedData, err.Error()); wsErr != nil {
+						log.Error(wsErr)
+					}
+				default:
+					log.Errorf("Unknown error occured: %s\n", err.Error())
 				}
-			case errors.As(err, &mrnErr):
-				if wsErr := c.Close(websocket.StatusUnsupportedData, err.Error()); wsErr != nil {
-					log.Error(wsErr)
-				}
-			default:
-				log.Errorf("Unknown error occured: %s\n", err.Error())
+				return
 			}
-			return
+		} else {
+			// No TLS - dev mode, trust all agents
+			authenticated = true
+			log.Warnf("Accepting unauthenticated Agent connection from %s (no TLS)", agentMrn)
 		}
 
 		var agent *Agent
@@ -678,7 +690,11 @@ func handleSubscribeDirect(mmtpMessage *mmtp.MmtpMessage, agent *Agent, subscrib
 		errMsg.SendErrorMessage(mmtpMessage.GetUuid(), "The directMessages flag needs to be true to be able to subscribe to direct messages", request.Context(), c)
 		return nil
 	}
-	if (agent.Mrn == "") || (len(request.TLS.PeerCertificates) == 0) {
+	if agent.Mrn == "" {
+		errMsg.SendErrorMessage(mmtpMessage.GetUuid(), "You need to be authenticated to be able to subscribe to direct messages", request.Context(), c)
+		return nil
+	}
+	if request.TLS != nil && len(request.TLS.PeerCertificates) == 0 {
 		errMsg.SendErrorMessage(mmtpMessage.GetUuid(), "You need to be authenticated to be able to subscribe to direct messages", request.Context(), c)
 		return nil
 	}
@@ -824,11 +840,14 @@ func handleSend(mmtpMessage *mmtp.MmtpMessage, outgoingChannel chan<- *mmtp.Mmtp
 			return
 		}
 
-		err := auth.VerifySignatureOnMessage(mmtpMessage, signatureAlgorithm, request)
-		if err != nil {
-			log.Warn("Verification of signature on message failed:", err)
-			errMsg.SendErrorMessage(mmtpMessage.GetUuid(), "Could not authenticate message signature", request.Context(), c)
-			return
+		// Only verify signatures when TLS is active
+		if request.TLS != nil {
+			err := auth.VerifySignatureOnMessage(mmtpMessage, signatureAlgorithm, request)
+			if err != nil {
+				log.Warn("Verification of signature on message failed:", err)
+				errMsg.SendErrorMessage(mmtpMessage.GetUuid(), "Could not authenticate message signature", request.Context(), c)
+				return
+			}
 		}
 
 		if len(send.GetApplicationMessage().GetHeader().GetSubject()) > 100 {
@@ -842,8 +861,8 @@ func handleSend(mmtpMessage *mmtp.MmtpMessage, outgoingChannel chan<- *mmtp.Mmtp
 			for _, recipient := range header.GetRecipients().Recipients {
 				a, exists := mrnToAgent[recipient]
 				if exists && a.directMessages {
-					if err = a.QueueMessage(mmtpMessage); err != nil {
-						log.Error("Could not queue message to agent:", err)
+					if qErr := a.QueueMessage(mmtpMessage); qErr != nil {
+						log.Error("Could not queue message to agent:", qErr)
 					}
 				}
 			}
@@ -854,8 +873,8 @@ func handleSend(mmtpMessage *mmtp.MmtpMessage, outgoingChannel chan<- *mmtp.Mmtp
 			if exists {
 				for _, subscriber := range sub.Subscribers {
 					if subscriber.Mrn != agent.Mrn {
-						if err = subscriber.QueueMessage(mmtpMessage); err != nil {
-							log.Error("Could not queue message to agent:", err)
+						if qErr := subscriber.QueueMessage(mmtpMessage); qErr != nil {
+							log.Error("Could not queue message to agent:", qErr)
 						}
 					}
 				}

@@ -135,15 +135,20 @@ func NewMMSRouter(p2p *host.Host, pubSub *pubsub.PubSub, listeningAddr string, i
 		}
 	}
 
-	httpServer := http.Server{
-		Addr:    listeningAddr,
-		Handler: handleHttpConnection(p2p, pubSub, incomingChannel, outgoingChannel, subs, subMu, edgeRouters, erMu, topicHandles, ctx, wg),
-		TLSConfig: &tls.Config{
+	var tlsConfig *tls.Config
+	if certPool != nil {
+		tlsConfig = &tls.Config{
 			ClientAuth:            tls.RequireAndVerifyClientCert,
-			ClientCAs:             certPool, // this should come from a file containing the CAs we trust
+			ClientCAs:             certPool,
 			MinVersion:            tls.VersionTLS12,
 			VerifyPeerCertificate: verifyEdgeRouterCertificate(),
-		},
+		}
+	}
+
+	httpServer := http.Server{
+		Addr:      listeningAddr,
+		Handler:   handleHttpConnection(p2p, pubSub, incomingChannel, outgoingChannel, subs, subMu, edgeRouters, erMu, topicHandles, ctx, wg),
+		TLSConfig: tlsConfig,
 	}
 
 	return &MMSRouter{
@@ -277,31 +282,36 @@ func handleHttpConnection(p2p *host.Host, pubSub *pubsub.PubSub, incomingChannel
 		erMrn = strings.ToLower(erMrn)
 
 		//Make sure all authentication checks pass, and otherwise return. ER MUST be authenticated
-		_, authenticated, err := auth.AuthenticateConsumer(request, erMrn)
+		// Allow unauthenticated connections when TLS is not configured (dev mode)
+		if request.TLS != nil {
+			_, authenticated, err := auth.AuthenticateConsumer(request, erMrn)
 
-		if err != nil {
-			var certErr *auth.CertValErr
-			var sigAlgErr *auth.SigAlgErr
-			var mrnErr *auth.MrnMismatchErr
-			switch {
-			case errors.As(err, &certErr):
-			case errors.As(err, &sigAlgErr):
-				if wsErr := c.Close(websocket.StatusPolicyViolation, err.Error()); wsErr != nil {
+			if err != nil {
+				var certErr *auth.CertValErr
+				var sigAlgErr *auth.SigAlgErr
+				var mrnErr *auth.MrnMismatchErr
+				switch {
+				case errors.As(err, &certErr):
+				case errors.As(err, &sigAlgErr):
+					if wsErr := c.Close(websocket.StatusPolicyViolation, err.Error()); wsErr != nil {
+						log.Error(wsErr)
+					}
+				case errors.As(err, &mrnErr):
+					if wsErr := c.Close(websocket.StatusUnsupportedData, err.Error()); wsErr != nil {
+						log.Error(wsErr)
+					}
+				default:
+					log.Errorf("Unknown error occured: %s\n", err.Error())
+				}
+				return
+			} else if !authenticated {
+				if wsErr := c.Close(websocket.StatusPolicyViolation, "Could not authenticate Edge Router"); wsErr != nil {
 					log.Error(wsErr)
 				}
-			case errors.As(err, &mrnErr):
-				if wsErr := c.Close(websocket.StatusUnsupportedData, err.Error()); wsErr != nil {
-					log.Error(wsErr)
-				}
-			default:
-				log.Errorf("Unknown error occured: %s\n", err.Error())
+				return
 			}
-			return
-		} else if !authenticated {
-			if wsErr := c.Close(websocket.StatusPolicyViolation, "Could not authenticate Edge Router"); wsErr != nil {
-				log.Error(wsErr)
-			}
-			return
+		} else {
+			log.Warnf("Accepting unauthenticated Edge Router connection from %s (no TLS)", erMrn)
 		}
 
 		var e *EdgeRouter
